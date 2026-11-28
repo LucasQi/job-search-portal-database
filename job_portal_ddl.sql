@@ -45,7 +45,7 @@ CREATE TABLE Job (
     EmployerID   INTEGER        NOT NULL,
     Title        VARCHAR(200)   NOT NULL,
     Description  TEXT,
-    Salary       DECIMAL(10, 2) CHECK (Salary >= 0),
+    Salary       DECIMAL(10, 2) CHECK (Salary IS NULL OR (typeof(Salary) IN ('integer', 'real') AND Salary >= 0)),
     PostedDate   TIMESTAMP      NOT NULL DEFAULT (DATETIME('now')),
     JobType      VARCHAR(20)    NOT NULL
                      CHECK (JobType IN ('Full-Time', 'Part-Time', 'Contract', 'Internship')),
@@ -73,7 +73,7 @@ CREATE TABLE CandidateSkills (
     CandidateID     INTEGER NOT NULL,
     SkillID         INTEGER NOT NULL,
     ExperienceYears INTEGER NOT NULL DEFAULT 0
-                        CHECK (ExperienceYears >= 0 AND ExperienceYears <= 50),
+                        CHECK (typeof(ExperienceYears) = 'integer' AND ExperienceYears BETWEEN 0 AND 50),
     PRIMARY KEY (CandidateID, SkillID),
     FOREIGN KEY (CandidateID) REFERENCES Candidate(CandidateID)
         ON DELETE CASCADE ON UPDATE CASCADE,
@@ -96,3 +96,9 @@ CREATE TABLE Applications (
     FOREIGN KEY (JobID)       REFERENCES Job(JobID)
         ON DELETE CASCADE ON UPDATE CASCADE
 );
+
+-- Reports about applications received use only records that reached submission.
+CREATE VIEW SubmittedApplications AS
+SELECT ApplicationID, CandidateID, JobID, Status, AppliedAt, CoverLetter
+FROM Applications
+WHERE Status IN ('Submitted', 'Under Review', 'Rejected', 'Accepted');
