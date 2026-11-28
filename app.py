@@ -1,21 +1,23 @@
+import re
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
 
-DB_PATH = Path("job_portal.db")
-QUERY_FILE = Path("job_portal_queries.sql")
+ROOT = Path(__file__).resolve().parent
+DB_PATH = ROOT / "job_portal.db"
+QUERY_FILE = ROOT / "job_portal_queries.sql"
+
 
 def get_connection():
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
+    return sqlite3.connect(f"{DB_PATH.as_uri()}?mode=ro", uri=True)
 
 
 def run_query(sql, params=()):
-    with get_connection() as conn:
+    with closing(get_connection()) as conn:
         return pd.read_sql_query(sql, conn, params=params)
 
 
@@ -24,40 +26,29 @@ def load_project_queries():
         return {}
 
     text = QUERY_FILE.read_text(encoding="utf-8")
-
-    # Split the SQL file into separate queries by semicolon
-    raw_queries = [q.strip() for q in text.split(";") if q.strip()]
-
     queries = {}
-
-    for index, raw_query in enumerate(raw_queries, start=1):
-        lines = raw_query.splitlines()
-
-        # Use the first comment line as the query title if available
-        title = f"Query {index}"
-        if lines and lines[0].strip().startswith("--"):
-            title = lines[0].replace("--", "").strip()
-
-        # Remove comment lines from the actual SQL code
-        sql_body = "\n".join(
-            line for line in lines if not line.strip().startswith("--")
-        ).strip()
-
-        if sql_body:
-            queries[title] = sql_body
-
+    start = 0
+    for end in re.finditer(r";|\Z", text):
+        statement = text[start:end.end()].strip()
+        if end.group() and not sqlite3.complete_statement(statement):
+            continue  # A semicolon inside a string or comment is part of the SQL.
+        start = end.end()
+        title = f"Query {len(queries) + 1}"
+        if statement.startswith("--"):
+            header, _, statement = statement.partition("\n")
+            title = header[2:].strip()
+        if statement.strip():
+            queries[title] = statement.strip()
     return queries
-
-
-
 
 
 st.set_page_config(page_title="Job Search Portal", layout="wide")
 
-st.title("Job Search Portal Database Interface")
+st.title("Job Search Portal")
 
 if not DB_PATH.exists():
-    st.error("Database file not found. Make sure job_portal.db is in the same folder as app.py.")
+    st.info("Build the sample database from the project directory, then refresh this page.")
+    st.code("python build_database.py", language="bash")
     st.stop()
 
 
@@ -95,17 +86,21 @@ if menu == "Home":
     SELECT 'Applications', COUNT(*) FROM Applications;
     """
 
-    st.dataframe(run_query(counts_query), use_container_width=True)
-    st.success("Database connected successfully.")
+    st.dataframe(
+        run_query(counts_query), width="stretch", hide_index=True,
+        column_config={"TableName": "Table", "RowCount": "Records"},
+    )
 
 
 elif menu == "Browse Jobs":
     st.header("Browse and Search Jobs")
 
-    keyword = st.text_input("Search by job title, company, or location")
+    search, salary, kind = st.columns([2, 1, 1])
+    keyword = search.text_input("Job title, company, or location")
 
-    min_salary = st.number_input(
-        "Minimum salary",
+    min_salary = salary.number_input(
+        "Minimum salary ($)",
+        help="A minimum of zero also includes jobs with no listed salary.",
         min_value=0,
         value=0,
         step=5000,
@@ -119,19 +114,12 @@ elif menu == "Browse Jobs":
 
     job_types = ["All"] + job_types_df["JobType"].tolist()
 
-    selected_type = st.selectbox("Job type", job_types)
+    selected_type = kind.selectbox("Job type", job_types)
 
     sql = """
     SELECT
-        j.JobID,
-        j.Title,
-        co.CompanyName,
-        i.IndustryName,
-        j.JobType,
-        j.Location,
-        j.Salary,
-        j.PostedDate,
-        e.FirstName || ' ' || e.LastName AS EmployerContact
+        j.Title, co.CompanyName, j.Location, j.Salary, j.JobType, i.IndustryName,
+        j.PostedDate, e.FirstName || ' ' || e.LastName AS EmployerContact, j.JobID
     FROM Job j
     INNER JOIN Employer e
         ON j.EmployerID = e.EmployerID
@@ -139,35 +127,41 @@ elif menu == "Browse Jobs":
         ON e.CompanyID = co.CompanyID
     INNER JOIN Industry i
         ON co.IndustryID = i.IndustryID
-    WHERE j.Salary >= ?
+    WHERE (? = 0 OR j.Salary >= ?)
     """
 
-    params = [min_salary]
+    params = [min_salary, min_salary]
 
+    keyword = keyword.strip()
     if keyword:
         sql += """
         AND (
-            j.Title LIKE ?
-            OR co.CompanyName LIKE ?
-            OR j.Location LIKE ?
+            instr(lower(j.Title), lower(?)) > 0
+            OR instr(lower(co.CompanyName), lower(?)) > 0
+            OR instr(lower(j.Location), lower(?)) > 0
         )
         """
-        search_value = f"%{keyword}%"
-        params.extend([search_value, search_value, search_value])
+        params.extend([keyword] * 3)
 
     if selected_type != "All":
         sql += " AND j.JobType = ?"
         params.append(selected_type)
 
-    sql += " ORDER BY j.Salary DESC;"
+    sql += " ORDER BY j.Salary DESC, j.JobID;"
 
     jobs_df = run_query(sql, params)
 
-    st.write(f"Showing {len(jobs_df)} job result(s).")
-    st.dataframe(jobs_df, use_container_width=True)
+    st.caption(f"{len(jobs_df)} matching jobs" if len(jobs_df) != 1 else "1 matching job")
+    st.dataframe(
+        jobs_df, width="stretch", hide_index=True,
+        column_config={"CompanyName": "Company", "Salary": st.column_config.NumberColumn(format="dollar"),
+                       "JobType": "Job type", "IndustryName": "Industry", "PostedDate": "Posted",
+                       "EmployerContact": "Recruiter", "JobID": "Job ID"},
+    )
 
 elif menu == "Applications Dashboard":
     st.header("Applications Dashboard")
+    st.caption("Includes drafts and submitted applications.")
 
     status_options_df = run_query("""
         SELECT DISTINCT Status
@@ -190,7 +184,7 @@ elif menu == "Applications Dashboard":
         a.Status,
         a.AppliedAt,
         CASE
-            WHEN a.CoverLetter IS NULL THEN 'No'
+            WHEN NULLIF(TRIM(a.CoverLetter, char(9,10,11,12,13,32,160)), '') IS NULL THEN 'No'
             ELSE 'Yes'
         END AS HasCoverLetter
     FROM Applications a
@@ -210,21 +204,26 @@ elif menu == "Applications Dashboard":
         sql += " WHERE a.Status = ?"
         params.append(selected_status)
 
-    sql += " ORDER BY a.AppliedAt DESC;"
+    sql += " ORDER BY a.AppliedAt DESC, a.ApplicationID;"
 
     applications_df = run_query(sql, params)
 
-    st.write(f"Showing {len(applications_df)} application result(s).")
-    st.dataframe(applications_df, use_container_width=True)
-
+    st.caption(f"{len(applications_df)} application records")
+    st.dataframe(
+        applications_df, width="stretch", hide_index=True,
+        column_config={"Salary": st.column_config.NumberColumn(format="dollar"),
+                       "CandidateName": "Candidate", "JobTitle": "Job", "CompanyName": "Company",
+                       "AppliedAt": "Recorded", "HasCoverLetter": "Cover letter", "ApplicationID": "ID"},
+    )
 
 
 elif menu == "Project Query Demo":
     st.header("Project Query Demo")
 
-    st.write(
-        "This page runs the 10 meaningful SQL queries used in the project presentation."
-    )
+    if run_query("SELECT name FROM sqlite_master WHERE type='view' AND name='SubmittedApplications'").empty:
+        st.warning("These reports need the updated schema. Back up any local edits, "
+                   "then run python build_database.py from the project directory.")
+        st.stop()
 
     project_queries = load_project_queries()
 
@@ -238,14 +237,14 @@ elif menu == "Project Query Demo":
 
         sql = project_queries[query_name]
 
-        st.subheader("SQL Code")
-        st.code(sql, language="sql")
+        with st.expander("View SQL"):
+            st.code(sql, language="sql")
 
         if st.button("Run Query"):
             try:
                 result = run_query(sql)
                 st.subheader("Query Result")
-                st.dataframe(result, use_container_width=True)
-                st.success("Query ran successfully.")
+                st.dataframe(result, width="stretch", hide_index=True)
+                st.caption(f"{len(result)} rows returned.")
             except Exception as error:
                 st.error(f"Query failed: {error}")
